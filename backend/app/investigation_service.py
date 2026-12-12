@@ -128,15 +128,16 @@ async def collect_live_intelligence(
     if not selected:
         selected = [s for s in settings.INTELLIGENCE_SOURCES if s.get("default_selected")]
 
+    sem = asyncio.Semaphore(3)
+
     async def query_source(src: dict[str, Any]) -> tuple[dict[str, Any], TinyFishResult]:
-        res = await tinyfish_service.run_automation(
-            source=src["name"],
-            url=src["url"],
-            goal=_build_source_goal(src, topic_filter),
-            max_steps=20,
-            max_duration_seconds=100,
-        )
-        return src, res
+        async with sem:
+            res = await tinyfish_service.run_automation(
+                source=src["name"],
+                url=src["url"],
+                goal=_build_source_goal(src, topic_filter),
+            )
+            return src, res
 
     results = await asyncio.gather(*(query_source(src) for src in selected))
 
@@ -249,11 +250,16 @@ async def collect_live_intelligence(
 
             source_statuses.append({**meta, "extracted_count": src_count})
 
-    # Correlate newly inserted findings
+    # Correlate newly inserted findings (deduplicated by target)
+    seen_targets: set[str] = set()
     for finding in saved_items[:15]:
+        t = finding["cve_ids"][0] if finding["cve_ids"] else finding["title"][:60]
+        if t in seen_targets:
+            continue
+        seen_targets.add(t)
         correlate_target(
             investigation_id=f"FEED-{finding['id']}",
-            target=finding["cve_ids"][0] if finding["cve_ids"] else finding["title"][:60],
+            target=t,
             target_type="cve" if finding["cve_ids"] else "advisory",
             text_corpus=f"{finding['title']} {finding['description']}",
             extracted_cves=finding["cve_ids"],
@@ -279,11 +285,23 @@ async def collect_live_intelligence(
     }
 
 
+def _dedup_links(links: list[dict[str, str]]) -> list[dict[str, str]]:
+    seen: set[str] = set()
+    out: list[dict[str, str]] = []
+    for link in links:
+        u = str(link.get("url") or "").strip()
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        out.append({"source": str(link.get("source") or "Source"), "url": u})
+    return out
+
+
 async def _fetch_epss(cve_id: str) -> tuple[Optional[float], Optional[float], Optional[str]]:
     """Fetch official FIRST EPSS probability for a CVE (public unauthenticated JSON API)."""
     url = f"https://api.first.org/data/v1/epss?cve={quote(cve_id)}"
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.get(url)
         if resp.status_code == 200:
             payload = resp.json()
@@ -295,6 +313,79 @@ async def _fetch_epss(cve_id: str) -> tuple[Optional[float], Optional[float], Op
     except Exception:
         pass
     return None, None, None
+
+
+async def _fetch_nvd_api_fallback(cve_id: str) -> Optional[dict[str, Any]]:
+    """Fallback to official NIST NVD 2.0 JSON API if TinyFish NVD lookup fails or times out."""
+    url = f"https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={quote(cve_id)}"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+        if resp.status_code != 200:
+            return None
+        vulns = resp.json().get("vulnerabilities") or []
+        if not vulns:
+            return None
+        cve = vulns[0].get("cve") or {}
+        descs = [d.get("value") for d in cve.get("descriptions", []) if d.get("lang") == "en"]
+        metrics = cve.get("metrics") or {}
+        cvss_score = None
+        cvss_vector = None
+        severity = None
+        for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV40", "cvssMetricV2"):
+            arr = metrics.get(key) or []
+            if arr:
+                cvss_data = arr[0].get("cvssData") or {}
+                cvss_score = cvss_data.get("baseScore")
+                cvss_vector = cvss_data.get("vectorString")
+                severity = cvss_data.get("baseSeverity") or arr[0].get("baseSeverity")
+                break
+        refs = [r.get("url") for r in cve.get("references", [])[:5] if r.get("url")]
+        weaknesses = []
+        for w in cve.get("weaknesses", []):
+            for d in w.get("description", []):
+                if d.get("value") and d["value"] != "NVD-CWE-noinfo":
+                    weaknesses.append(d["value"])
+        return {
+            "cve_id": cve_id,
+            "description": descs[0] if descs else "",
+            "cvss_score": cvss_score,
+            "cvss_vector": cvss_vector,
+            "severity": severity,
+            "published_date": (cve.get("published") or "")[:10] or "Not available",
+            "last_modified_date": (cve.get("lastModified") or "")[:10] or "Not available",
+            "affected_products": [],
+            "weaknesses": weaknesses,
+            "references": refs,
+            "source_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
+        }
+    except Exception:
+        return None
+
+
+async def _fetch_cisa_kev_fallback(cve_id: str) -> Optional[dict[str, Any]]:
+    """Fallback to official CISA KEV JSON feed if TinyFish CISA KEV lookup fails or times out."""
+    url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+        if resp.status_code != 200:
+            return None
+        for entry in resp.json().get("vulnerabilities", []):
+            if str(entry.get("cveID") or "").upper() == cve_id.upper():
+                return {
+                    "in_kev": True,
+                    "date_added": entry.get("dateAdded"),
+                    "due_date": entry.get("dueDate"),
+                    "vendor_project": entry.get("vendorProject"),
+                    "product": entry.get("product"),
+                    "known_ransomware_campaign_use": entry.get("knownRansomwareCampaignUse"),
+                    "required_action": entry.get("requiredAction"),
+                    "notes": entry.get("notes"),
+                }
+        return {"in_kev": False}
+    except Exception:
+        return None
 
 
 async def investigate_cve(cve_id: str, asset_exposure: str = "unknown") -> dict[str, Any]:
@@ -345,16 +436,31 @@ async def investigate_cve(cve_id: str, asset_exposure: str = "unknown") -> dict[
 
     nvd_data = nvd_res.data if nvd_res.ok and isinstance(nvd_res.data, dict) else {}
     kev_data = kev_res.data if kev_res.ok and isinstance(kev_res.data, dict) else {}
+    nvd_available = nvd_res.ok and bool(nvd_data)
+    kev_available = kev_res.ok and ("in_kev" in kev_data)
 
-    if nvd_res.ok:
+    # Fast official-feed fallback ONLY if TinyFish failed/timed out on a source
+    if not nvd_available:
+        fb_nvd = await _fetch_nvd_api_fallback(cve_id)
+        if fb_nvd:
+            nvd_data = fb_nvd
+            nvd_available = True
+            source_links.append({"source": "NIST NVD (API Fallback)", "url": nvd_url})
+        else:
+            errors.append(f"NIST NVD lookup failed: {nvd_res.error}")
+    else:
         source_links.append({"source": "NIST NVD", "url": str(nvd_data.get("source_url") or nvd_url)})
-    else:
-        errors.append(f"NIST NVD lookup failed: {nvd_res.error}")
 
-    if kev_res.ok:
-        source_links.append({"source": "CISA KEV", "url": kev_url})
+    if not kev_available:
+        fb_kev = await _fetch_cisa_kev_fallback(cve_id)
+        if fb_kev is not None:
+            kev_data = fb_kev
+            kev_available = True
+            source_links.append({"source": "CISA KEV (Feed Fallback)", "url": kev_url})
+        else:
+            errors.append(f"CISA KEV lookup failed: {kev_res.error}")
     else:
-        errors.append(f"CISA KEV lookup failed: {kev_res.error}")
+        source_links.append({"source": "CISA KEV", "url": kev_url})
 
     if epss_url:
         source_links.append({"source": "FIRST EPSS", "url": epss_url})
@@ -379,7 +485,7 @@ async def investigate_cve(cve_id: str, asset_exposure: str = "unknown") -> dict[
     exploitation_status = (
         f"Confirmed Exploited — Listed in CISA KEV (Added: {kev_data.get('date_added') or 'Unknown'}, Due: {kev_data.get('due_date') or 'Unknown'})"
         if in_cisa_kev
-        else ("Not listed in CISA KEV" if kev_res.ok else "Not available (CISA KEV check failed)")
+        else ("Not listed in CISA KEV" if kev_available else "Not available (CISA KEV check failed)")
     )
 
     published_date = str(nvd_data.get("published_date") or "Not available")
@@ -405,7 +511,7 @@ async def investigate_cve(cve_id: str, asset_exposure: str = "unknown") -> dict[
         in_cisa_kev=in_cisa_kev,
         confirmed_exploitation=confirmed_exploitation,
         asset_exposure=asset_exposure,
-        source_count=sum([1 if nvd_res.ok else 0, 1 if kev_res.ok else 0, 1 if epss_score is not None else 0]),
+        source_count=sum([1 if nvd_available else 0, 1 if kev_available else 0, 1 if epss_score is not None else 0]),
         has_description=description != "Not available",
     )
 
@@ -457,6 +563,7 @@ async def investigate_cve(cve_id: str, asset_exposure: str = "unknown") -> dict[
         else (f"{severity} Severity Vulnerability" if severity != "Not available" else "Unverified / Incomplete")
     )
 
+    source_links = _dedup_links(source_links)
     report = await build_structured_report(
         investigation_id=inv_id,
         created_at=now,
@@ -471,7 +578,7 @@ async def investigate_cve(cve_id: str, asset_exposure: str = "unknown") -> dict[
         errors=errors,
     )
 
-    status = "completed" if not errors else ("partial" if nvd_res.ok or kev_res.ok else "failed")
+    status = "completed" if not errors else ("partial" if nvd_available or kev_available else "failed")
     summary = report["executive_summary"]
 
     _save_investigation(
@@ -512,11 +619,11 @@ async def investigate_indicator(indicator: str, indicator_type: str) -> dict[str
 
     otx_kind = "IPv4" if indicator_type == "ip" and ":" not in indicator else ("IPv6" if indicator_type == "ip" else "domain")
     otx_url = f"https://otx.alienvault.com/indicator/{otx_kind}/{quote(lookup_host)}"
-    urlhaus_url = "https://urlhaus.abuse.ch/browse.php"
+    urlhaus_url = f"https://urlhaus.abuse.ch/browse.php?search={quote(lookup_host)}"
 
     otx_goal = (
-        f"Check AlienVault OTX intelligence page {otx_url} for indicator '{lookup_host}'. "
-        "Do NOT visit the target domain itself. Extract ONLY observed facts from OTX. Return JSON with keys: "
+        f"Read the AlienVault OTX page {otx_url} for '{lookup_host}'. "
+        "Do NOT visit the target domain itself. Extract ONLY observed facts on the page. Return JSON with keys: "
         "found (boolean), pulse_count (number), verdict (malicious/suspicious/clean/unknown), "
         "reputation_summary (string), threat_categories (array of strings), "
         "related_reports (array of objects with title, date, url), "
@@ -524,8 +631,8 @@ async def investigate_indicator(indicator: str, indicator_type: str) -> dict[str
         "detection_evidence (array of strings)."
     )
     urlhaus_goal = (
-        f"On URLhaus ({urlhaus_url}), search for '{lookup_host}' (or '{indicator}'). "
-        "Extract whether any malicious URLs, payloads, or botnet/malware tags are listed for this indicator. "
+        f"Read the pre-filtered URLhaus search results page {urlhaus_url} for '{lookup_host}'. "
+        "Extract whether any malicious URLs, payloads, or botnet/malware tags appear in the results table. "
         "Return JSON with keys: listed (boolean), match_count (number), threat_types (array of strings), "
         "malware_tags (array of strings), evidence_entries (array of strings), source_url (string)."
     )
@@ -535,15 +642,11 @@ async def investigate_indicator(indicator: str, indicator_type: str) -> dict[str
             source="AlienVault OTX",
             url=otx_url,
             goal=otx_goal,
-            max_steps=20,
-            max_duration_seconds=110,
         ),
         tinyfish_service.run_automation(
             source="URLhaus",
             url=urlhaus_url,
             goal=urlhaus_goal,
-            max_steps=20,
-            max_duration_seconds=110,
         ),
     )
 
@@ -686,6 +789,7 @@ async def investigate_indicator(indicator: str, indicator_type: str) -> dict[str
         primary_source_url=source_links[0]["url"] if source_links else "",
     )
 
+    source_links = _dedup_links(source_links)
     report = await build_structured_report(
         investigation_id=inv_id,
         created_at=now,

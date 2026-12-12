@@ -11,13 +11,13 @@ load_dotenv(BACKEND_DIR / ".env")
 
 
 def _read_env_key(name: str) -> str:
-    env_val = os.getenv(name, "").strip()
+    env_val = os.getenv(name, "").strip().strip('"').strip("'").strip()
     if env_val:
         return env_val
     for env_path in (ROOT_DIR / ".env", BACKEND_DIR / ".env"):
         if env_path.exists():
             vals = dotenv_values(env_path)
-            val = str(vals.get(name) or "").strip()
+            val = str(vals.get(name) or "").strip().strip('"').strip("'").strip()
             if val:
                 return val
     return ""
@@ -30,7 +30,9 @@ class Settings:
 
     TINYFISH_BASE_URL: str = os.getenv("TINYFISH_BASE_URL", "https://agent.tinyfish.ai").rstrip("/")
     TINYFISH_RUN_ENDPOINT: str = "/v1/automation/run"
-    TINYFISH_TIMEOUT_SECONDS: float = float(os.getenv("TINYFISH_TIMEOUT_SECONDS", "150"))
+    TINYFISH_TIMEOUT_SECONDS: float = float(
+        os.getenv("TINYFISH_TIMEOUT_SECONDS", "48" if os.getenv("VERCEL") else "120")
+    )
 
     @property
     def tinyfish_api_key(self) -> str:

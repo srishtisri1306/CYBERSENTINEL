@@ -38,24 +38,30 @@ class TinyFishResult:
         }
 
 
-def _extract_json_payload(raw_result: Any) -> Any:
-    """Parse TinyFish `result` whether it's already structured JSON or text containing JSON."""
-    if raw_result is None:
-        return None
-    if isinstance(raw_result, (dict, list)):
+def _extract_json_payload(raw_result: Any, _depth: int = 0) -> Any:
+    """Parse TinyFish `result` whether it's already structured JSON, nested `result`, or text containing JSON."""
+    if raw_result is None or _depth > 3:
+        return raw_result
+    if isinstance(raw_result, dict):
+        # Unwrap single-key {"result": ...} wrapper that TinyFish sometimes returns
+        if set(raw_result.keys()) == {"result"}:
+            return _extract_json_payload(raw_result["result"], _depth + 1)
+        return raw_result
+    if isinstance(raw_result, list):
         return raw_result
     if isinstance(raw_result, str):
         text = raw_result.strip()
         if not text:
             return None
-        # Strip markdown fences if present
         fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
         if fence_match:
             text = fence_match.group(1).strip()
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and set(parsed.keys()) == {"result"}:
+                return _extract_json_payload(parsed["result"], _depth + 1)
+            return parsed
         except json.JSONDecodeError:
-            # Try finding outermost JSON object or array
             for opener, closer in [("{", "}"), ("[", "]")]:
                 start = text.find(opener)
                 end = text.rfind(closer)
@@ -135,7 +141,10 @@ class TinyFishService:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
 
             if resp.status_code == 401:
-                msg = "TinyFish authentication failed (HTTP 401). Verify TINYFISH_API_KEY in .env."
+                msg = (
+                    "TinyFish authentication failed (HTTP 401). Verify TINYFISH_API_KEY in .env "
+                    "or Vercel Environment Variables (no quotes or extra spaces), then redeploy/retry."
+                )
                 log_activity("tinyfish_run", url, "error", "HTTP_401")
                 return TinyFishResult(
                     ok=False,

@@ -73,12 +73,17 @@ CREATE TABLE IF NOT EXISTS activity_logs (
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_findings_severity ON threat_findings(severity);
+CREATE INDEX IF NOT EXISTS idx_findings_source ON threat_findings(source_name);
+CREATE INDEX IF NOT EXISTS idx_investigations_created ON investigations(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_correlations_inv ON correlations(investigation_id);
 """
 
 
 def init_db() -> None:
     settings.DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(settings.DATABASE_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(settings.DATABASE_PATH), check_same_thread=False, timeout=15.0)
     try:
         conn.executescript(_SCHEMA_SQL)
         conn.commit()
@@ -88,9 +93,9 @@ def init_db() -> None:
 
 @contextmanager
 def get_conn() -> Iterator[sqlite3.Connection]:
-    if not settings.DATABASE_PATH.exists():
+    if not settings.DATABASE_PATH.exists() or settings.DATABASE_PATH.stat().st_size == 0:
         init_db()
-    conn = sqlite3.connect(str(settings.DATABASE_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(settings.DATABASE_PATH), check_same_thread=False, timeout=15.0)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
