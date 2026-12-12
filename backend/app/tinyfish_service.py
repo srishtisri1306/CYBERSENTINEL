@@ -141,11 +141,24 @@ class TinyFishService:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
 
             if resp.status_code == 401:
+                detail = ""
+                try:
+                    err_json = resp.json()
+                    if isinstance(err_json.get("error"), dict):
+                        code = err_json["error"].get("code") or ""
+                        emsg = err_json["error"].get("message") or ""
+                        detail = f"{code}: {emsg}".strip(": ")
+                    else:
+                        detail = str(err_json.get("error") or err_json.get("detail") or "")
+                except Exception:
+                    detail = ""
+                prefix_ok = api_key.startswith("sk-tinyfish-")
                 msg = (
-                    "TinyFish authentication failed (HTTP 401). Verify TINYFISH_API_KEY in .env "
-                    "or Vercel Environment Variables (no quotes or extra spaces), then redeploy/retry."
+                    f"TinyFish authentication failed (HTTP 401{f' - {detail}' if detail else ''}). "
+                    f"Key check: len={len(api_key)}, valid_prefix={prefix_ok}. "
+                    "Verify TINYFISH_API_KEY in .env or Vercel Environment Variables and redeploy."
                 )
-                log_activity("tinyfish_run", url, "error", "HTTP_401")
+                log_activity("tinyfish_run", url, "error", f"HTTP_401 len={len(api_key)} prefix_ok={prefix_ok}")
                 return TinyFishResult(
                     ok=False,
                     source=source,

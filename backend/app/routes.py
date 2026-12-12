@@ -27,11 +27,14 @@ router = APIRouter(prefix="/api")
 
 @router.get("/health")
 def health_check():
+    tf_key = settings.tinyfish_api_key
     return {
         "status": "ok",
         "service": settings.APP_NAME,
         "version": settings.VERSION,
         "tinyfish_configured": tinyfish_service.is_configured(),
+        "tinyfish_key_prefix_ok": tf_key.startswith("sk-tinyfish-") if tf_key else False,
+        "tinyfish_key_length": len(tf_key),
         "gemini_configured": bool(settings.gemini_api_key),
     }
 

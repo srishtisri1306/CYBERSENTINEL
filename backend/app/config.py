@@ -10,14 +10,23 @@ load_dotenv(ROOT_DIR / ".env")
 load_dotenv(BACKEND_DIR / ".env")
 
 
+def _normalize_secret(raw: str, env_name: str) -> str:
+    val = (raw or "").strip().strip('"').strip("'").strip()
+    if val.startswith(f"{env_name}="):
+        val = val[len(env_name) + 1 :].strip().strip('"').strip("'").strip()
+    if val.lower().startswith("bearer "):
+        val = val[7:].strip()
+    return val
+
+
 def _read_env_key(name: str) -> str:
-    env_val = os.getenv(name, "").strip().strip('"').strip("'").strip()
+    env_val = _normalize_secret(os.getenv(name, ""), name)
     if env_val:
         return env_val
     for env_path in (ROOT_DIR / ".env", BACKEND_DIR / ".env"):
         if env_path.exists():
             vals = dotenv_values(env_path)
-            val = str(vals.get(name) or "").strip().strip('"').strip("'").strip()
+            val = _normalize_secret(str(vals.get(name) or ""), name)
             if val:
                 return val
     return ""
