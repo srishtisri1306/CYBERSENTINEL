@@ -40,7 +40,13 @@ class Settings:
     def gemini_api_key(self) -> str:
         return _read_env_key("GEMINI_API_KEY")
 
-    DATABASE_PATH: Path = BACKEND_DIR / "cybersentry.db"
+    # Vercel serverless functions have a read-only bundle directory; only /tmp is writable.
+    DATABASE_PATH: Path = Path(
+        os.getenv(
+            "DATABASE_PATH",
+            "/tmp/cybersentry.db" if os.getenv("VERCEL") else str(BACKEND_DIR / "cybersentry.db"),
+        )
+    )
 
     INTELLIGENCE_SOURCES = [
         {
